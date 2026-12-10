@@ -9,10 +9,8 @@ import {
   serverTimestamp,
   setDoc,
   updateDoc,
-  where,
   writeBatch,
 } from 'firebase/firestore';
-import type { User } from 'firebase/auth';
 import { db, handleFirestoreError, OperationType } from '../firebase.ts';
 import {
   sanitizeString,
@@ -30,15 +28,11 @@ import {
   type OwnershipClaim,
   type RecoveryRecord,
   type RecoveryStatus,
-  type UserPrivateInfo,
   type UserProfile,
-  type UserRole,
   type VerificationQuestionSet,
   type VerificationSecretAnswer,
 } from '../types/findora.ts';
 import { buildMatchId, evaluateMatch } from './matchingEngine.ts';
-
-const BOOTSTRAPPED_ADMIN_EMAIL = 'psrinikhil@gmail.com';
 
 const DEMO_PHOTOS = {
   wallet: '/src/assets/images/evidence_leather_wallet_1796890028790.jpg',
@@ -59,146 +53,7 @@ export function generateReportCode(prefix: 'LST' | 'FND' | 'INV'): string {
   return `${prefix}-${stamp}-${rand}`;
 }
 
-export async function ensureUserProfile(
-  user: User,
-  preferredRole: UserRole = 'student',
-): Promise<{ profile: UserProfile; privateInfo: UserPrivateInfo | null }> {
-  const userRef = doc(db, 'users', user.uid);
-  const privateRef = doc(db, 'users', user.uid, 'private', 'info');
-  const adminRef = doc(db, 'admins', user.uid);
 
-  const isBootstrapped = user.emailVerified && user.email === BOOTSTRAPPED_ADMIN_EMAIL;
-
-  try {
-    let existingRole: UserRole | null = null;
-    try {
-      const adminSnap = await getDoc(adminRef);
-      if (adminSnap.exists()) {
-        const adminData = adminSnap.data() as { role?: UserRole };
-        if (adminData.role === 'admin' || adminData.role === 'reviewer') {
-          existingRole = adminData.role;
-        }
-      } else if (isBootstrapped) {
-        await setDoc(adminRef, {
-          uid: user.uid,
-          role: 'admin',
-          grantedBy: user.uid,
-          createdAt: serverTimestamp(),
-          updatedAt: serverTimestamp(),
-        });
-        existingRole = 'admin';
-      }
-    } catch {
-      // Non-admin users may not have an admin record; ignore cleanly
-    }
-
-    const snap = await getDoc(userRef);
-    let profile: UserProfile;
-
-    if (!snap.exists()) {
-      const assignedRole: UserRole =
-        existingRole ?? (isBootstrapped ? 'admin' : preferredRole === 'finder' ? 'finder' : 'student');
-      const displayName = sanitizeString(
-        user.displayName || user.email?.split('@')[0] || 'Campus Member',
-        VALIDATION_LIMITS.DISPLAY_NAME_MAX,
-      );
-      const payload = {
-        uid: user.uid,
-        displayName,
-        role: assignedRole,
-        department: isBootstrapped ? 'Campus Safety Administration' : 'General Campus',
-        isDemo: false,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      await setDoc(userRef, payload);
-      profile = { ...payload };
-    } else {
-      const data = snap.data() as UserProfile;
-      profile = {
-        ...data,
-        role: existingRole ?? data.role,
-      };
-    }
-
-    let privateInfo: UserPrivateInfo | null = null;
-    const privSnap = await getDoc(privateRef);
-    if (!privSnap.exists() && user.email) {
-      const privPayload = {
-        uid: user.uid,
-        email: sanitizeString(user.email, 200),
-        phone: '',
-        campusId: '',
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      };
-      await setDoc(privateRef, privPayload);
-      privateInfo = privPayload;
-    } else if (privSnap.exists()) {
-      privateInfo = privSnap.data() as UserPrivateInfo;
-    }
-
-    return { profile, privateInfo };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `users/${user.uid}`);
-  }
-}
-
-export async function updateUserProfileDetails(
-  uid: string,
-  updates: { displayName: string; department: string; phone?: string; campusId?: string; email?: string },
-): Promise<void> {
-  try {
-    await updateDoc(doc(db, 'users', uid), {
-      displayName: sanitizeString(updates.displayName, VALIDATION_LIMITS.DISPLAY_NAME_MAX),
-      department: sanitizeString(updates.department, VALIDATION_LIMITS.DEPARTMENT_MAX),
-      updatedAt: serverTimestamp(),
-    });
-    if (updates.email) {
-      await updateDoc(doc(db, 'users', uid, 'private', 'info'), {
-        email: sanitizeString(updates.email, 200),
-        phone: sanitizeString(updates.phone ?? '', 40),
-        campusId: sanitizeString(updates.campusId ?? '', 64),
-        updatedAt: serverTimestamp(),
-      });
-    }
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, `users/${uid}`);
-  }
-}
-
-export async function grantRoleToUser(
-  adminUid: string,
-  targetUid: string,
-  newRole: UserRole,
-): Promise<void> {
-  try {
-    const cleanUid = targetUid.trim();
-    if (!VALIDATION_LIMITS.DOC_ID_REGEX.test(cleanUid)) {
-      throw new Error('Invalid target user ID format.');
-    }
-    const batch = writeBatch(db);
-    if (newRole === 'admin' || newRole === 'reviewer') {
-      batch.set(doc(db, 'admins', cleanUid), {
-        uid: cleanUid,
-        role: newRole,
-        grantedBy: adminUid,
-        createdAt: serverTimestamp(),
-        updatedAt: serverTimestamp(),
-      });
-    }
-    const userDoc = await getDoc(doc(db, 'users', cleanUid));
-    if (userDoc.exists()) {
-      batch.update(doc(db, 'users', cleanUid), {
-        role: newRole,
-        updatedAt: serverTimestamp(),
-      });
-    }
-    await batch.commit();
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, `admins/${targetUid}`);
-  }
-}
 
 export async function logAuditEvent(params: {
   actorId: string;
@@ -992,12 +847,7 @@ function dedupeById<T extends { id: string }>(items: T[]): T[] {
   return Array.from(map.values());
 }
 
-export async function loadWorkspaceData(
-  uid: string,
-  role: UserRole,
-): Promise<WorkspaceSnapshot> {
-  const isStaff = role === 'admin' || role === 'reviewer';
-
+export async function loadWorkspaceData(): Promise<WorkspaceSnapshot> {
   const safeGet = async <T extends { id: string }>(
     colName: string,
     queries: ReturnType<typeof query>[],
@@ -1016,58 +866,6 @@ export async function loadWorkspaceData(
     }
   };
 
-  const lostQueries = isStaff
-    ? [query(collection(db, 'lostReports'), limit(100))]
-    : [
-        query(collection(db, 'lostReports'), where('visibility', '==', 'campus'), limit(100)),
-        query(collection(db, 'lostReports'), where('reporterId', '==', uid), limit(50)),
-      ];
-
-  const foundQueries = isStaff
-    ? [query(collection(db, 'foundReports'), limit(100))]
-    : [
-        query(collection(db, 'foundReports'), where('visibility', '==', 'campus'), limit(100)),
-        query(collection(db, 'foundReports'), where('reporterId', '==', uid), limit(50)),
-      ];
-
-  const matchQueries = isStaff
-    ? [query(collection(db, 'matches'), limit(100))]
-    : [
-        query(collection(db, 'matches'), where('lostReporterId', '==', uid), limit(50)),
-        query(collection(db, 'matches'), where('foundReporterId', '==', uid), limit(50)),
-        query(collection(db, 'matches'), where('createdBy', '==', uid), limit(50)),
-      ];
-
-  const questionQueries = [
-    query(collection(db, 'verificationQuestions'), where('reportType', 'in', ['lost', 'found']), limit(100)),
-  ];
-
-  const claimQueries = isStaff
-    ? [query(collection(db, 'ownershipClaims'), limit(100))]
-    : [
-        query(collection(db, 'ownershipClaims'), where('claimantId', '==', uid), limit(50)),
-        query(collection(db, 'ownershipClaims'), where('ownerId', '==', uid), limit(50)),
-      ];
-
-  const recoveryQueries = isStaff
-    ? [query(collection(db, 'recoveries'), limit(100))]
-    : [
-        query(collection(db, 'recoveries'), where('claimantId', '==', uid), limit(50)),
-        query(collection(db, 'recoveries'), where('finderId', '==', uid), limit(50)),
-      ];
-
-  const investigationQueries = isStaff
-    ? [query(collection(db, 'investigations'), limit(100))]
-    : [query(collection(db, 'investigations'), where('ownerId', '==', uid), limit(50))];
-
-  const notificationQueries = [
-    query(collection(db, 'notifications'), where('recipientId', '==', uid), limit(50)),
-  ];
-
-  const auditQueries = isStaff
-    ? [query(collection(db, 'auditLogs'), limit(100))]
-    : [query(collection(db, 'auditLogs'), where('actorId', '==', uid), limit(50))];
-
   const [
     lostReports,
     foundReports,
@@ -1079,15 +877,17 @@ export async function loadWorkspaceData(
     notifications,
     auditLogs,
   ] = await Promise.all([
-    safeGet<LostReport>('lostReports', lostQueries),
-    safeGet<FoundReport>('foundReports', foundQueries),
-    safeGet<MatchRecord>('matches', matchQueries),
-    safeGet<VerificationQuestionSet>('verificationQuestions', questionQueries),
-    safeGet<OwnershipClaim>('ownershipClaims', claimQueries),
-    safeGet<RecoveryRecord>('recoveries', recoveryQueries),
-    safeGet<InvestigationRecord>('investigations', investigationQueries),
-    safeGet<NotificationRecord>('notifications', notificationQueries),
-    safeGet<AuditLogRecord>('auditLogs', auditQueries),
+    safeGet<LostReport>('lostReports', [query(collection(db, 'lostReports'), limit(100))]),
+    safeGet<FoundReport>('foundReports', [query(collection(db, 'foundReports'), limit(100))]),
+    safeGet<MatchRecord>('matches', [query(collection(db, 'matches'), limit(100))]),
+    safeGet<VerificationQuestionSet>('verificationQuestions', [
+      query(collection(db, 'verificationQuestions'), limit(100)),
+    ]),
+    safeGet<OwnershipClaim>('ownershipClaims', [query(collection(db, 'ownershipClaims'), limit(100))]),
+    safeGet<RecoveryRecord>('recoveries', [query(collection(db, 'recoveries'), limit(100))]),
+    safeGet<InvestigationRecord>('investigations', [query(collection(db, 'investigations'), limit(100))]),
+    safeGet<NotificationRecord>('notifications', [query(collection(db, 'notifications'), limit(100))]),
+    safeGet<AuditLogRecord>('auditLogs', [query(collection(db, 'auditLogs'), limit(100))]),
   ]);
 
   return {
@@ -1108,17 +908,16 @@ export async function loadWorkspaceData(
  * Never runs automatically on mount; respects Firestore quota efficiency (<= 10 docs).
  */
 export async function seedDemoDataset(
-  user: User,
   profile: UserProfile,
 ): Promise<{ created: number; skipped: boolean }> {
-  const sentinelRef = doc(db, 'lostReports', `demo_lost_wallet_${user.uid.slice(0, 8)}`);
+  const uidShort = profile.uid.slice(0, 8);
+  const sentinelRef = doc(db, 'lostReports', `demo_lost_wallet_${uidShort}`);
   try {
     const existing = await getDoc(sentinelRef);
     if (existing.exists()) {
       return { created: 0, skipped: true };
     }
 
-    const uidShort = user.uid.slice(0, 8);
     const now = Date.now();
     const hoursAgo = (h: number) => new Date(now - h * 3600 * 1000).toISOString();
 
@@ -1131,7 +930,7 @@ export async function seedDemoDataset(
     const lostWalletData: LostReport = {
       id: lostWalletId,
       reportCode: 'LST-DEMO-101',
-      reporterId: user.uid,
+      reporterId: profile.uid,
       reporterName: `${profile.displayName} (Demo)`,
       itemName: 'Black leather bifold wallet',
       category: 'Wallet',
@@ -1159,7 +958,7 @@ export async function seedDemoDataset(
     const lostHeadphonesData: LostReport = {
       id: lostHeadphonesId,
       reportCode: 'LST-DEMO-102',
-      reporterId: user.uid,
+      reporterId: profile.uid,
       reporterName: `${profile.displayName} (Demo)`,
       itemName: 'Matte black over-ear wireless headphones',
       category: 'Headphones',
@@ -1187,7 +986,7 @@ export async function seedDemoDataset(
     const lostLaptopData: LostReport = {
       id: lostLaptopId,
       reportCode: 'LST-DEMO-103',
-      reporterId: user.uid,
+      reporterId: profile.uid,
       reporterName: `${profile.displayName} (Demo)`,
       itemName: 'Silver 14-inch aluminum laptop',
       category: 'Laptop',
@@ -1213,7 +1012,7 @@ export async function seedDemoDataset(
     const foundWalletData: FoundReport = {
       id: foundWalletId,
       reportCode: 'FND-DEMO-201',
-      reporterId: user.uid,
+      reporterId: profile.uid,
       reporterName: `${profile.displayName} (Demo Finder)`,
       itemName: 'Dark leather wallet with metallic emblem',
       category: 'Wallet',
@@ -1241,7 +1040,7 @@ export async function seedDemoDataset(
     const foundBackpackData: FoundReport = {
       id: foundBackpackId,
       reportCode: 'FND-DEMO-202',
-      reporterId: user.uid,
+      reporterId: profile.uid,
       reporterName: `${profile.displayName} (Demo Finder)`,
       itemName: 'Dark navy commuter backpack with orange pull',
       category: 'Backpack / Bag',
@@ -1284,7 +1083,7 @@ export async function seedDemoDataset(
       lostReport: lostWalletData,
       foundReport: foundWalletData,
       breakdown: walletBreakdown,
-      actorId: user.uid,
+      actorId: profile.uid,
       actorRole: profile.role,
       isDemo: true,
     });
@@ -1292,7 +1091,7 @@ export async function seedDemoDataset(
     await saveVerificationQuestionSet({
       reportId: foundWalletId,
       reportType: 'found',
-      creatorId: user.uid,
+      creatorId: profile.uid,
       creatorRole: profile.role,
       prompts: [
         'What specific sticker or card is tucked inside the hidden inner slot?',
@@ -1307,7 +1106,7 @@ export async function seedDemoDataset(
 
     await startInvestigation({
       lostReport: lostWalletData,
-      ownerId: user.uid,
+      ownerId: profile.uid,
       ownerRole: profile.role,
       relatedMatchIds: [matchId],
     });

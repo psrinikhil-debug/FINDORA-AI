@@ -1,4 +1,3 @@
-import { auth } from '../firebase.ts';
 import type {
   FoundReport,
   GeminiVisualAnalysis,
@@ -6,18 +5,6 @@ import type {
 } from '../types/findora.ts';
 import type { CampusAnalyticsSummary } from './analyticsEngine.ts';
 import type { CandidateMatchResult } from './matchingEngine.ts';
-
-async function getBearerHeaders(extra: Record<string, string> = {}): Promise<Record<string, string>> {
-  const user = auth.currentUser;
-  if (!user) {
-    throw new Error('You must be signed in to perform this action.');
-  }
-  const token = await user.getIdToken();
-  return {
-    Authorization: `Bearer ${token}`,
-    ...extra,
-  };
-}
 
 async function parseJsonOrThrow<T>(res: Response): Promise<T> {
   const contentType = res.headers.get('content-type') ?? '';
@@ -41,13 +28,11 @@ export async function uploadEvidencePhoto(
   visibility: 'campus' | 'private';
   storageMode: string;
 }> {
-  const headers = await getBearerHeaders();
   const form = new FormData();
   form.append('image', file);
   form.append('visibility', visibility);
   const res = await fetch('/api/uploads/image', {
     method: 'POST',
-    headers,
     body: form,
   });
   return parseJsonOrThrow(res);
@@ -60,10 +45,9 @@ export async function updateEvidencePhotoVisibility(
   if (!photoUrl.startsWith('/api/uploads/')) return null;
   const filename = photoUrl.slice('/api/uploads/'.length);
   if (!filename) return null;
-  const headers = await getBearerHeaders({ 'Content-Type': 'application/json' });
   const res = await fetch(`/api/uploads/${encodeURIComponent(filename)}/visibility`, {
     method: 'PATCH',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ visibility }),
   });
   return parseJsonOrThrow(res);
@@ -74,25 +58,13 @@ export async function analyzeEvidencePhoto(file: File): Promise<{
   analyzedBy: string;
   timestamp: string;
 }> {
-  const headers = await getBearerHeaders();
   const form = new FormData();
   form.append('image', file);
   const res = await fetch('/api/ai/analyze-image', {
     method: 'POST',
-    headers,
     body: form,
   });
   return parseJsonOrThrow(res);
-}
-
-export async function fetchProtectedImageBlobUrl(photoUrl: string): Promise<string> {
-  const headers = await getBearerHeaders();
-  const res = await fetch(photoUrl, { method: 'GET', headers });
-  if (!res.ok) {
-    throw new Error('Unable to load protected photograph.');
-  }
-  const blob = await res.blob();
-  return URL.createObjectURL(blob);
 }
 
 export async function fetchInvestigationAssist(payload: {
@@ -110,10 +82,9 @@ export async function fetchInvestigationAssist(payload: {
   };
   timestamp: string;
 }> {
-  const headers = await getBearerHeaders({ 'Content-Type': 'application/json' });
   const res = await fetch('/api/ai/investigation-assist', {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
   });
   return parseJsonOrThrow(res);
@@ -127,10 +98,9 @@ export async function fetchAnalyticsInsights(summary: CampusAnalyticsSummary): P
   };
   timestamp: string;
 }> {
-  const headers = await getBearerHeaders({ 'Content-Type': 'application/json' });
   const res = await fetch('/api/ai/analytics-insights', {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ summary }),
   });
   return parseJsonOrThrow(res);
@@ -142,20 +112,18 @@ export async function evaluateMatchesOnServer(
   existingMatchIds: string[],
   minScore = 30,
 ): Promise<{ candidates: CandidateMatchResult[]; count: number }> {
-  const headers = await getBearerHeaders({ 'Content-Type': 'application/json' });
   const res = await fetch('/api/matching/evaluate', {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ lostReports, foundReports, existingMatchIds, minScore }),
   });
   return parseJsonOrThrow(res);
 }
 
 export async function exportAnalyticsCsvFromServer(summary: CampusAnalyticsSummary): Promise<string> {
-  const headers = await getBearerHeaders({ 'Content-Type': 'application/json' });
   const res = await fetch('/api/analytics/export-csv', {
     method: 'POST',
-    headers,
+    headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ summary }),
   });
   if (!res.ok) {

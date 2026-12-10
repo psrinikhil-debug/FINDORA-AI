@@ -2,22 +2,14 @@ rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
 
-    // Global safety net: default deny everything
+    // Global safety net: default deny everything not explicitly validated below
     match /{document=**} {
       allow read, write: if false;
     }
 
     // =========================================================================
-    // HARDENED GLOBAL PRIMITIVES
+    // VALIDATION PRIMITIVES (UNAUTHENTICATED OPEN WORKSPACE WITH STRICT SCHEMAS)
     // =========================================================================
-    function isSignedIn() {
-      return request.auth != null;
-    }
-
-    function isVerifiedUser() {
-      return isSignedIn() && request.auth.token.email_verified == true;
-    }
-
     function isValidId(id) {
       return id is string && id.size() >= 1 && id.size() <= 128 && id.matches('^[a-zA-Z0-9_\\-]+$');
     }
@@ -28,38 +20,6 @@ service cloud.firestore {
 
     function existing() {
       return resource.data;
-    }
-
-    function isBootstrappedAdmin() {
-      return isVerifiedUser() && request.auth.token.email == 'psrinikhil@gmail.com';
-    }
-
-    function isAdmin() {
-      return isBootstrappedAdmin() || (
-        isVerifiedUser() &&
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role == 'admin'
-      );
-    }
-
-    function isReviewerOrAdmin() {
-      return isAdmin() || (
-        isVerifiedUser() &&
-        exists(/databases/$(database)/documents/admins/$(request.auth.uid)) &&
-        get(/databases/$(database)/documents/admins/$(request.auth.uid)).data.role in ['reviewer', 'admin']
-      );
-    }
-
-    function isReportOwner(reportType, reportId) {
-      return (
-        reportType == 'found' &&
-        exists(/databases/$(database)/documents/foundReports/$(reportId)) &&
-        get(/databases/$(database)/documents/foundReports/$(reportId)).data.reporterId == request.auth.uid
-      ) || (
-        reportType == 'lost' &&
-        exists(/databases/$(database)/documents/lostReports/$(reportId)) &&
-        get(/databases/$(database)/documents/lostReports/$(reportId)).data.reporterId == request.auth.uid
-      );
     }
 
     function isBoundedString(val, minLen, maxLen) {
@@ -84,42 +44,19 @@ service cloud.firestore {
       );
     }
 
+    function reportExists(reportType, reportId) {
+      return (
+        reportType == 'found' &&
+        exists(/databases/$(database)/documents/foundReports/$(reportId))
+      ) || (
+        reportType == 'lost' &&
+        exists(/databases/$(database)/documents/lostReports/$(reportId))
+      );
+    }
+
     // =========================================================================
-    // ENTITY VALIDATION BLUEPRINTS (ANTI-UPDATE-GAP)
+    // ENTITY VALIDATION BLUEPRINTS
     // =========================================================================
-    function isValidUserProfile(data) {
-      return data.keys().hasAll(['uid', 'displayName', 'role', 'isDemo', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'displayName', 'role', 'department', 'isDemo', 'createdAt', 'updatedAt']) &&
-        isValidId(data.uid) &&
-        isBoundedString(data.displayName, 1, 100) &&
-        data.role in ['student', 'finder', 'reviewer', 'admin'] &&
-        isOptionalBoundedString(data, 'department', 120) &&
-        data.isDemo is bool &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidUserPrivateInfo(data) {
-      return data.keys().hasAll(['uid', 'email', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'email', 'phone', 'campusId', 'createdAt', 'updatedAt']) &&
-        isValidId(data.uid) &&
-        isBoundedString(data.email, 3, 200) &&
-        isOptionalBoundedString(data, 'phone', 40) &&
-        isOptionalBoundedString(data, 'campusId', 64) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
-    function isValidAdminRecord(data) {
-      return data.keys().hasAll(['uid', 'role', 'grantedBy', 'createdAt', 'updatedAt']) &&
-        data.keys().hasOnly(['uid', 'role', 'grantedBy', 'createdAt', 'updatedAt']) &&
-        isValidId(data.uid) &&
-        data.role in ['reviewer', 'admin'] &&
-        isValidId(data.grantedBy) &&
-        data.createdAt is timestamp &&
-        data.updatedAt is timestamp;
-    }
-
     function isValidLostReport(data) {
       return data.keys().hasAll([
         'reportCode', 'reporterId', 'reporterName', 'itemName', 'category',
@@ -396,151 +333,55 @@ service cloud.firestore {
     // COLLECTION RULES
     // =========================================================================
 
-    // 1. Users (non-PII operational profile) & Isolated Private Info
+    // Account/PII & Admin collections remain locked down while auth is disabled
     match /users/{userId} {
-      allow get: if isVerifiedUser() && isValidId(userId) && (userId == request.auth.uid || isReviewerOrAdmin());
-      allow list: if isVerifiedUser() && (resource.data.uid == request.auth.uid || isAdmin());
-      allow create: if isVerifiedUser() && isValidId(userId) && isValidUserProfile(incoming()) &&
-        userId == request.auth.uid &&
-        incoming().uid == request.auth.uid &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (incoming().role in ['student', 'finder'] || isBootstrappedAdmin());
-      allow update: if isVerifiedUser() && isValidId(userId) && isValidUserProfile(incoming()) &&
-        incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            userId == request.auth.uid &&
-            incoming().role == existing().role &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'department', 'updatedAt'])
-          )
-        );
-      allow delete: if isAdmin() && isValidId(userId);
-
+      allow read, write: if false;
       match /private/{docId} {
-        allow get: if isVerifiedUser() && isValidId(userId) && isValidId(docId) && (userId == request.auth.uid || isAdmin());
-        allow list: if false;
-        allow create: if isVerifiedUser() && isValidId(userId) && isValidId(docId) &&
-          isValidUserPrivateInfo(incoming()) &&
-          userId == request.auth.uid &&
-          incoming().uid == request.auth.uid &&
-          incoming().createdAt == request.time &&
-          incoming().updatedAt == request.time;
-        allow update: if isVerifiedUser() && isValidId(userId) && isValidId(docId) &&
-          isValidUserPrivateInfo(incoming()) &&
-          userId == request.auth.uid &&
-          incoming().uid == existing().uid &&
-          incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time &&
-          incoming().diff(existing()).affectedKeys().hasOnly(['email', 'phone', 'campusId', 'updatedAt']);
-        allow delete: if isAdmin() && isValidId(userId) && isValidId(docId);
+        allow read, write: if false;
       }
     }
 
-    // 2. Trusted Admin & Reviewer Registry
     match /admins/{userId} {
-      allow get: if isVerifiedUser() && isValidId(userId) && (userId == request.auth.uid || isAdmin());
-      allow list: if isAdmin() && resource.data.role in ['reviewer', 'admin'];
-      allow create: if isVerifiedUser() && isValidId(userId) && isValidAdminRecord(incoming()) &&
-        incoming().uid == userId &&
-        incoming().createdAt == request.time &&
-        incoming().updatedAt == request.time &&
-        (isAdmin() || (isBootstrappedAdmin() && userId == request.auth.uid && incoming().grantedBy == request.auth.uid));
-      allow update: if isAdmin() && isValidId(userId) && isValidAdminRecord(incoming()) &&
-        incoming().uid == existing().uid &&
-        incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time &&
-        incoming().diff(existing()).affectedKeys().hasOnly(['role', 'grantedBy', 'updatedAt']);
-      allow delete: if isAdmin() && isValidId(userId);
+      allow read, write: if false;
     }
 
-    // 3. Lost Reports
+    // Lost Reports
     match /lostReports/{reportId} {
-      allow get: if isVerifiedUser() && isValidId(reportId) &&
-        (existing().visibility == 'campus' || existing().reporterId == request.auth.uid || isReviewerOrAdmin());
-      allow list: if isVerifiedUser() &&
-        (resource.data.visibility == 'campus' || resource.data.reporterId == request.auth.uid || isReviewerOrAdmin());
-      allow create: if isVerifiedUser() && isValidId(reportId) && isValidLostReport(incoming()) &&
-        incoming().reporterId == request.auth.uid &&
+      allow get: if isValidId(reportId);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidId(reportId) && isValidLostReport(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         incoming().status in ['active', 'potential_match'];
-      allow update: if isVerifiedUser() && isValidId(reportId) && isValidLostReport(incoming()) &&
+      allow update: if isValidId(reportId) && isValidLostReport(incoming()) &&
         incoming().reporterId == existing().reporterId &&
         incoming().reportCode == existing().reportCode &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isReviewerOrAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-          ) || (
-            existing().reporterId == request.auth.uid &&
-            existing().status != 'recovered' &&
-            incoming().status != 'recovered' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'itemName', 'category', 'photoUrl', 'description', 'primaryColor',
-              'secondaryColors', 'brand', 'material', 'shape', 'distinctiveFeatures',
-              'locationName', 'latitude', 'longitude', 'incidentAt', 'additionalNotes',
-              'aiAnalysisSummary', 'aiUncertainties', 'aiAnalyzed', 'status', 'visibility', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if isVerifiedUser() && isValidId(reportId) &&
-        (isAdmin() || (existing().reporterId == request.auth.uid && existing().status != 'recovered'));
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(reportId) && existing().status != 'recovered';
     }
 
-    // 4. Found Reports
+    // Found Reports
     match /foundReports/{reportId} {
-      allow get: if isVerifiedUser() && isValidId(reportId) &&
-        (existing().visibility == 'campus' || existing().reporterId == request.auth.uid || isReviewerOrAdmin());
-      allow list: if isVerifiedUser() &&
-        (resource.data.visibility == 'campus' || resource.data.reporterId == request.auth.uid || isReviewerOrAdmin());
-      allow create: if isVerifiedUser() && isValidId(reportId) && isValidFoundReport(incoming()) &&
-        incoming().reporterId == request.auth.uid &&
+      allow get: if isValidId(reportId);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidId(reportId) && isValidFoundReport(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         incoming().status in ['active', 'potential_match'];
-      allow update: if isVerifiedUser() && isValidId(reportId) && isValidFoundReport(incoming()) &&
+      allow update: if isValidId(reportId) && isValidFoundReport(incoming()) &&
         incoming().reporterId == existing().reporterId &&
         incoming().reportCode == existing().reportCode &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isReviewerOrAdmin() &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-          ) || (
-            existing().reporterId == request.auth.uid &&
-            existing().status != 'recovered' &&
-            incoming().status != 'recovered' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'itemName', 'category', 'photoUrl', 'description', 'primaryColor',
-              'secondaryColors', 'brand', 'material', 'shape', 'visibleCharacteristics',
-              'locationName', 'latitude', 'longitude', 'incidentAt', 'additionalNotes',
-              'aiAnalysisSummary', 'aiUncertainties', 'aiAnalyzed', 'status', 'visibility', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if isVerifiedUser() && isValidId(reportId) &&
-        (isAdmin() || (existing().reporterId == request.auth.uid && existing().status != 'recovered'));
+        incoming().updatedAt == request.time;
+      allow delete: if isValidId(reportId) && existing().status != 'recovered';
     }
 
-    // 5. Intelligent Matches
+    // Intelligent Matches
     match /matches/{matchId} {
-      allow get: if isVerifiedUser() && isValidId(matchId) && (
-        existing().lostReporterId == request.auth.uid ||
-        existing().foundReporterId == request.auth.uid ||
-        existing().createdBy == request.auth.uid ||
-        isReviewerOrAdmin()
-      );
-      allow list: if isVerifiedUser() && (
-        resource.data.lostReporterId == request.auth.uid ||
-        resource.data.foundReporterId == request.auth.uid ||
-        resource.data.createdBy == request.auth.uid ||
-        isReviewerOrAdmin()
-      );
-      allow create: if isVerifiedUser() && isValidId(matchId) && isValidMatch(incoming()) &&
-        incoming().createdBy == request.auth.uid &&
+      allow get: if isValidId(matchId);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidId(matchId) && isValidMatch(incoming()) &&
         incoming().status == 'potential_match' &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
@@ -548,95 +389,60 @@ service cloud.firestore {
         exists(/databases/$(database)/documents/foundReports/$(incoming().foundReportId)) &&
         incoming().lostReporterId == get(/databases/$(database)/documents/lostReports/$(incoming().lostReportId)).data.reporterId &&
         incoming().foundReporterId == get(/databases/$(database)/documents/foundReports/$(incoming().foundReportId)).data.reporterId;
-      allow update: if isVerifiedUser() && isValidId(matchId) && isValidMatch(incoming()) &&
+      allow update: if isValidId(matchId) && isValidMatch(incoming()) &&
         incoming().lostReportId == existing().lostReportId &&
         incoming().foundReportId == existing().foundReportId &&
         incoming().lostReporterId == existing().lostReporterId &&
         incoming().foundReporterId == existing().foundReporterId &&
         incoming().createdBy == existing().createdBy &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isReviewerOrAdmin() &&
-            existing().status != 'recovered' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-          ) || (
-            (existing().lostReporterId == request.auth.uid || existing().foundReporterId == request.auth.uid) &&
-            existing().status == 'potential_match' &&
-            incoming().status == 'verification_pending' &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt'])
-          )
-        );
-      allow delete: if isAdmin() && isValidId(matchId);
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'updatedAt']);
+      allow delete: if false;
     }
 
-    // 6. Verification Questions (Prompts) & Strictly Isolated Secret Answers
+    // Verification Questions & Expected Answers
     match /verificationQuestions/{questionId} {
-      allow get: if isVerifiedUser() && isValidId(questionId);
-      allow list: if isVerifiedUser() && resource.data.reportType in ['lost', 'found'];
-      allow create: if isVerifiedUser() && isValidId(questionId) && isValidQuestionSet(incoming()) &&
+      allow get: if isValidId(questionId);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidId(questionId) && isValidQuestionSet(incoming()) &&
         questionId == 'vq_' + incoming().reportId &&
-        incoming().creatorId == request.auth.uid &&
-        (isReportOwner(incoming().reportType, incoming().reportId) || isReviewerOrAdmin()) &&
+        reportExists(incoming().reportType, incoming().reportId) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(questionId) && isValidQuestionSet(incoming()) &&
+      allow update: if isValidId(questionId) && isValidQuestionSet(incoming()) &&
         questionId == 'vq_' + existing().reportId &&
         incoming().creatorId == existing().creatorId &&
         incoming().reportId == existing().reportId &&
         incoming().reportType == existing().reportType &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            (existing().creatorId == request.auth.uid || isReportOwner(existing().reportType, existing().reportId)) &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['prompts', 'updatedAt'])
-          )
-        );
-      allow delete: if isVerifiedUser() && isValidId(questionId) &&
-        (isAdmin() || existing().creatorId == request.auth.uid || isReportOwner(existing().reportType, existing().reportId));
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['prompts', 'updatedAt']);
+      allow delete: if isValidId(questionId);
 
-      // Private answers: NEVER readable by claimants or general users
       match /secrets/{secretId} {
-        allow get: if isVerifiedUser() && isValidId(questionId) && isValidId(secretId) && (
-          get(/databases/$(database)/documents/verificationQuestions/$(questionId)).data.creatorId == request.auth.uid ||
-          isReviewerOrAdmin()
-        );
+        allow get: if isValidId(questionId) && secretId == 'expected';
         allow list: if false;
-        allow create: if isVerifiedUser() && isValidId(questionId) && secretId == 'expected' &&
+        allow create: if isValidId(questionId) && secretId == 'expected' &&
           isValidSecretAnswer(incoming()) &&
-          incoming().creatorId == request.auth.uid &&
           incoming().createdAt == request.time &&
           incoming().updatedAt == request.time &&
-          getAfter(/databases/$(database)/documents/verificationQuestions/$(questionId)).data.creatorId == request.auth.uid;
-        allow update: if isVerifiedUser() && isValidId(questionId) && secretId == 'expected' &&
+          existsAfter(/databases/$(database)/documents/verificationQuestions/$(questionId));
+        allow update: if isValidId(questionId) && secretId == 'expected' &&
           isValidSecretAnswer(incoming()) &&
           incoming().creatorId == existing().creatorId &&
           incoming().createdAt == existing().createdAt &&
-          incoming().updatedAt == request.time && (
-            isAdmin() || (
-              existing().creatorId == request.auth.uid &&
-              get(/databases/$(database)/documents/verificationQuestions/$(questionId)).data.creatorId == request.auth.uid &&
-              incoming().diff(existing()).affectedKeys().hasOnly(['expectedAnswers', 'updatedAt'])
-            )
-          );
-        allow delete: if isAdmin() && isValidId(questionId) && isValidId(secretId);
+          incoming().updatedAt == request.time &&
+          incoming().diff(existing()).affectedKeys().hasOnly(['expectedAnswers', 'updatedAt']);
+        allow delete: if false;
       }
     }
 
-    // 7. Ownership Claims (Human-Only Approval)
+    // Ownership Claims
     match /ownershipClaims/{claimId} {
-      allow get: if isVerifiedUser() && isValidId(claimId) && (
-        existing().claimantId == request.auth.uid ||
-        existing().ownerId == request.auth.uid ||
-        isReviewerOrAdmin()
-      );
-      allow list: if isVerifiedUser() && (
-        resource.data.claimantId == request.auth.uid ||
-        resource.data.ownerId == request.auth.uid ||
-        isReviewerOrAdmin()
-      );
-      allow create: if isVerifiedUser() && isValidId(claimId) && isValidOwnershipClaim(incoming()) &&
-        incoming().claimantId == request.auth.uid &&
+      allow get: if isValidId(claimId);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidId(claimId) && isValidOwnershipClaim(incoming()) &&
         incoming().status == 'verification_pending' &&
         incoming().reviewerId == '' &&
         incoming().createdAt == request.time &&
@@ -645,38 +451,24 @@ service cloud.firestore {
         incoming().lostReportId == get(/databases/$(database)/documents/matches/$(incoming().matchId)).data.lostReportId &&
         incoming().foundReportId == get(/databases/$(database)/documents/matches/$(incoming().matchId)).data.foundReportId &&
         incoming().ownerId == get(/databases/$(database)/documents/matches/$(incoming().matchId)).data.foundReporterId;
-      allow update: if isVerifiedUser() && isValidId(claimId) && isValidOwnershipClaim(incoming()) &&
+      allow update: if isValidId(claimId) && isValidOwnershipClaim(incoming()) &&
         incoming().claimantId == existing().claimantId &&
         incoming().ownerId == existing().ownerId &&
         incoming().matchId == existing().matchId &&
         incoming().lostReportId == existing().lostReportId &&
         incoming().foundReportId == existing().foundReportId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isReviewerOrAdmin() &&
-            existing().status in ['verification_pending', 'verification_under_review'] &&
-            incoming().reviewerId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewerId', 'reviewerNotes', 'updatedAt'])
-          )
-        );
-      allow delete: if isAdmin() && isValidId(claimId);
+        incoming().updatedAt == request.time &&
+        existing().status in ['verification_pending', 'verification_under_review'] &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['status', 'reviewerId', 'reviewerNotes', 'updatedAt']);
+      allow delete: if false;
     }
 
-    // 8. Recovery Coordination (Authorized Confirmation Required for 'recovered')
+    // Recovery Coordination
     match /recoveries/{recoveryId} {
-      allow get: if isVerifiedUser() && isValidId(recoveryId) && (
-        existing().claimantId == request.auth.uid ||
-        existing().finderId == request.auth.uid ||
-        isReviewerOrAdmin()
-      );
-      allow list: if isVerifiedUser() && (
-        resource.data.claimantId == request.auth.uid ||
-        resource.data.finderId == request.auth.uid ||
-        isReviewerOrAdmin()
-      );
-      allow create: if isVerifiedUser() && isValidId(recoveryId) && isValidRecovery(incoming()) &&
-        isReviewerOrAdmin() &&
+      allow get: if isValidId(recoveryId);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidId(recoveryId) && isValidRecovery(incoming()) &&
         incoming().status in ['ownership_verified', 'recovery_scheduled'] &&
         incoming().confirmedBy == '' &&
         incoming().createdAt == request.time &&
@@ -685,86 +477,64 @@ service cloud.firestore {
         getAfter(/databases/$(database)/documents/ownershipClaims/$(incoming().claimId)).data.status == 'ownership_verified' &&
         incoming().matchId == getAfter(/databases/$(database)/documents/ownershipClaims/$(incoming().claimId)).data.matchId &&
         incoming().claimantId == getAfter(/databases/$(database)/documents/ownershipClaims/$(incoming().claimId)).data.claimantId;
-      allow update: if isVerifiedUser() && isValidId(recoveryId) && isValidRecovery(incoming()) &&
+      allow update: if isValidId(recoveryId) && isValidRecovery(incoming()) &&
         incoming().claimId == existing().claimId &&
         incoming().matchId == existing().matchId &&
         incoming().claimantId == existing().claimantId &&
         incoming().finderId == existing().finderId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            isReviewerOrAdmin() &&
-            existing().status != 'recovered' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'recoveryLocation', 'scheduledAt', 'instructions',
-              'confirmedBy', 'statusHistory', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if isAdmin() && isValidId(recoveryId);
+        incoming().updatedAt == request.time &&
+        existing().status != 'recovered' &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'recoveryLocation', 'scheduledAt', 'instructions',
+          'confirmedBy', 'statusHistory', 'updatedAt'
+        ]);
+      allow delete: if false;
     }
 
-    // 9. Investigations
+    // Investigations
     match /investigations/{investigationId} {
-      allow get: if isVerifiedUser() && isValidId(investigationId) &&
-        (existing().ownerId == request.auth.uid || isReviewerOrAdmin());
-      allow list: if isVerifiedUser() &&
-        (resource.data.ownerId == request.auth.uid || isReviewerOrAdmin());
-      allow create: if isVerifiedUser() && isValidId(investigationId) && isValidInvestigation(incoming()) &&
-        incoming().ownerId == request.auth.uid &&
+      allow get: if isValidId(investigationId);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidId(investigationId) && isValidInvestigation(incoming()) &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time &&
         exists(/databases/$(database)/documents/lostReports/$(incoming().lostReportId));
-      allow update: if isVerifiedUser() && isValidId(investigationId) && isValidInvestigation(incoming()) &&
+      allow update: if isValidId(investigationId) && isValidInvestigation(incoming()) &&
         incoming().ownerId == existing().ownerId &&
         incoming().lostReportId == existing().lostReportId &&
         incoming().caseCode == existing().caseCode &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            (existing().ownerId == request.auth.uid || isReviewerOrAdmin()) &&
-            existing().status != 'completed' &&
-            incoming().diff(existing()).affectedKeys().hasOnly([
-              'status', 'stagesCompleted', 'relatedMatchIds', 'aiSummary', 'timeline', 'updatedAt'
-            ])
-          )
-        );
-      allow delete: if isAdmin() && isValidId(investigationId);
+        incoming().updatedAt == request.time &&
+        existing().status != 'completed' &&
+        incoming().diff(existing()).affectedKeys().hasOnly([
+          'status', 'stagesCompleted', 'relatedMatchIds', 'aiSummary', 'timeline', 'updatedAt'
+        ]);
+      allow delete: if false;
     }
 
-    // 10. Notifications
+    // Notifications
     match /notifications/{notificationId} {
-      allow get: if isVerifiedUser() && isValidId(notificationId) &&
-        (existing().recipientId == request.auth.uid || isAdmin());
-      allow list: if isVerifiedUser() &&
-        (resource.data.recipientId == request.auth.uid || isAdmin());
-      allow create: if isVerifiedUser() && isValidId(notificationId) && isValidNotification(incoming()) &&
-        incoming().actorId == request.auth.uid &&
+      allow get: if isValidId(notificationId);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidId(notificationId) && isValidNotification(incoming()) &&
         incoming().isRead == false &&
         incoming().createdAt == request.time &&
         incoming().updatedAt == request.time;
-      allow update: if isVerifiedUser() && isValidId(notificationId) && isValidNotification(incoming()) &&
+      allow update: if isValidId(notificationId) && isValidNotification(incoming()) &&
         incoming().recipientId == existing().recipientId &&
         incoming().actorId == existing().actorId &&
         incoming().createdAt == existing().createdAt &&
-        incoming().updatedAt == request.time && (
-          isAdmin() || (
-            existing().recipientId == request.auth.uid &&
-            incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt'])
-          )
-        );
-      allow delete: if isVerifiedUser() && isValidId(notificationId) &&
-        (existing().recipientId == request.auth.uid || isAdmin());
+        incoming().updatedAt == request.time &&
+        incoming().diff(existing()).affectedKeys().hasOnly(['isRead', 'updatedAt']);
+      allow delete: if isValidId(notificationId);
     }
 
-    // 11. Audit Logs (Strictly Append-Only)
+    // Audit Logs (Strictly Append-Only)
     match /auditLogs/{logId} {
-      allow get: if isVerifiedUser() && isValidId(logId) &&
-        (existing().actorId == request.auth.uid || isReviewerOrAdmin());
-      allow list: if isVerifiedUser() &&
-        (resource.data.actorId == request.auth.uid || isReviewerOrAdmin());
-      allow create: if isVerifiedUser() && isValidId(logId) && isValidAuditLog(incoming()) &&
-        incoming().actorId == request.auth.uid &&
+      allow get: if isValidId(logId);
+      allow list: if request.query.limit <= 100;
+      allow create: if isValidId(logId) && isValidAuditLog(incoming()) &&
         incoming().createdAt == request.time;
       allow update: if false;
       allow delete: if false;

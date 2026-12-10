@@ -6,16 +6,12 @@ import multer from 'multer';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
-import { getApp, getApps, initializeApp } from 'firebase-admin/app';
-import { getAuth, type DecodedIdToken } from 'firebase-admin/auth';
 import {
   analyzeItemPhotograph,
   generateAnalyticsInsights,
   generateInvestigationBrief,
 } from './src/server/geminiService.ts';
 import {
-  canAccessEvidencePhoto,
-  canManageEvidencePhoto,
   createEvidenceStorageFromEnv,
   normalizeVisibility,
   type EvidenceStorageProvider,
@@ -24,14 +20,9 @@ import { generateCandidateMatches } from './src/services/matchingEngine.ts';
 import { buildAggregatedAnalyticsCsv, type CampusAnalyticsSummary } from './src/services/analyticsEngine.ts';
 import type { FoundReport, LostReport } from './src/types/findora.ts';
 
-interface AuthenticatedRequest extends Request {
-  firebaseUser?: DecodedIdToken;
-  isStaff?: boolean;
-}
-
 const MAX_UPLOAD_BYTES = 5 * 1024 * 1024; // 5 MB
 const SAFE_FILENAME_REGEX = /^[a-f0-9-]{36}\.(jpg|png|webp)$/;
-const BOOTSTRAPPED_ADMIN_EMAIL = 'psrinikhil@gmail.com';
+const DEFAULT_OPERATOR_ID = 'findora_operator';
 
 function loadFirebaseProjectId(): string | null {
   try {
@@ -43,15 +34,6 @@ function loadFirebaseProjectId(): string | null {
   } catch {
     return null;
   }
-}
-
-function getFirebaseAdminAuth() {
-  const projectId = loadFirebaseProjectId();
-  if (!projectId) {
-    throw new Error('Firebase project configuration is missing.');
-  }
-  const app = getApps().length ? getApp() : initializeApp({ projectId });
-  return getAuth(app);
 }
 
 export function detectImageMimeFromMagicBytes(buffer: Buffer): { mime: string; ext: 'jpg' | 'png' | 'webp' } | null {
@@ -83,27 +65,11 @@ export function detectImageMimeFromMagicBytes(buffer: Buffer): { mime: string; e
   return null;
 }
 
-/**
- * Resolves staff (reviewer/admin) privileges strictly from verified Firebase ID token claims
- * and explicit server-side allowlists (never from untrusted client request headers/bodies).
- */
-export function isStaffToken(decoded: DecodedIdToken, configuredStaffEmails: Set<string>): boolean {
-  if (decoded.email_verified !== true) return false;
-  const claims = decoded as Record<string, unknown>;
-  if (claims.admin === true || claims.role === 'admin' || claims.role === 'reviewer') {
-    return true;
-  }
-  const email = typeof decoded.email === 'string' ? decoded.email.trim().toLowerCase() : '';
-  return Boolean(email && configuredStaffEmails.has(email));
-}
-
 export interface CreateAppOptions {
-  verifyTokenOverride?: (token: string) => Promise<DecodedIdToken>;
   uploadDir?: string;
   storageOverride?: EvidenceStorageProvider;
   allowedOriginsOverride?: string[];
   nodeEnvOverride?: string;
-  staffEmailsOverride?: string[];
 }
 
 export function createApp(options: CreateAppOptions = {}) {
@@ -118,17 +84,6 @@ export function createApp(options: CreateAppOptions = {}) {
     createEvidenceStorageFromEnv({
       uploadDir: options.uploadDir,
     });
-
-  // Server-side staff allowlist (bootstrapped admin + explicit STAFF_EMAILS env)
-  const configuredStaffEmails = new Set<string>(
-    [
-      BOOTSTRAPPED_ADMIN_EMAIL,
-      ...(options.staffEmailsOverride ??
-        (process.env.STAFF_EMAILS ? process.env.STAFF_EMAILS.split(',') : [])),
-    ]
-      .map((e) => e.trim().toLowerCase())
-      .filter(Boolean),
-  );
 
   // Strict CORS allowlist: explicit APP_URL + ALLOWED_ORIGINS only (no wildcard Cloud Run origins)
   const rawOrigins = options.allowedOriginsOverride ?? [
@@ -155,7 +110,7 @@ export function createApp(options: CreateAppOptions = {}) {
       },
       credentials: false,
       methods: ['GET', 'POST', 'PATCH', 'OPTIONS'],
-      allowedHeaders: ['Content-Type', 'Authorization'],
+      allowedHeaders: ['Content-Type'],
     }),
   );
 
@@ -185,44 +140,6 @@ export function createApp(options: CreateAppOptions = {}) {
     limits: { fileSize: MAX_UPLOAD_BYTES, files: 1 },
   });
 
-  // Firebase ID token verification middleware (uses verifyIdToken without IAM requirement)
-  async function requireFirebaseAuth(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-    const authHeader = req.headers.authorization;
-    if (!authHeader || !authHeader.startsWith('Bearer ')) {
-      res.status(401).json({ error: 'Authentication required. Missing Bearer ID token.' });
-      return;
-    }
-    const token = authHeader.slice(7).trim();
-    if (!token || token.length > 4096) {
-      res.status(401).json({ error: 'Invalid authentication token format.' });
-      return;
-    }
-    try {
-      const decoded = options.verifyTokenOverride
-        ? await options.verifyTokenOverride(token)
-        : await getFirebaseAdminAuth().verifyIdToken(token);
-      if (decoded.email_verified !== true) {
-        res.status(403).json({ error: 'Verified email address is required to access FINDORA AI APIs.' });
-        return;
-      }
-      req.firebaseUser = decoded;
-      req.isStaff = isStaffToken(decoded, configuredStaffEmails);
-      next();
-    } catch {
-      res.status(401).json({ error: 'Invalid or expired Firebase ID token.' });
-    }
-  }
-
-  function requireStaffRole(req: AuthenticatedRequest, res: Response, next: NextFunction) {
-    if (!req.firebaseUser || !req.isStaff) {
-      res.status(403).json({
-        error: 'Authorized reviewer or administrator privileges are required for this endpoint.',
-      });
-      return;
-    }
-    next();
-  }
-
   // Public Health Endpoint for Cloud Run (reports truthful GCS vs local-dev status)
   app.get('/api/health', async (_req, res) => {
     const geminiConfigured = Boolean(
@@ -243,13 +160,12 @@ export function createApp(options: CreateAppOptions = {}) {
     });
   });
 
-  // Protected Image Upload (stores in GCS when configured, otherwise clearly labelled local-dev storage)
+  // Evidence Image Upload (stores in GCS when configured, otherwise clearly labelled local-dev storage)
   app.post(
     '/api/uploads/image',
-    requireFirebaseAuth,
     aiLimiter,
     upload.single('image'),
-    async (req: AuthenticatedRequest, res: Response) => {
+    async (req: Request, res: Response) => {
       try {
         if (!req.file || !req.file.buffer) {
           res.status(400).json({ error: 'No image file provided.' });
@@ -265,10 +181,9 @@ export function createApp(options: CreateAppOptions = {}) {
 
         const fileName = `${crypto.randomUUID()}.${detected.ext}`;
         const visibility = normalizeVisibility(req.body?.visibility);
-        const ownerId = req.firebaseUser!.uid;
 
         await storage.saveObject(fileName, req.file.buffer, {
-          ownerId,
+          ownerId: DEFAULT_OPERATOR_ID,
           visibility,
           mimeType: detected.mime,
           sizeBytes: req.file.buffer.length,
@@ -289,8 +204,8 @@ export function createApp(options: CreateAppOptions = {}) {
     },
   );
 
-  // Authenticated & Authorized Image Retrieval (enforces private report photo access control)
-  app.get('/api/uploads/:filename', requireFirebaseAuth, async (req: AuthenticatedRequest, res: Response) => {
+  // Evidence Image Retrieval (strict filename validation prevents path traversal)
+  app.get('/api/uploads/:filename', async (req: Request, res: Response) => {
     const filename = String(req.params.filename ?? '');
     if (!SAFE_FILENAME_REGEX.test(filename)) {
       res.status(400).json({ error: 'Invalid photograph identifier.' });
@@ -301,17 +216,6 @@ export function createApp(options: CreateAppOptions = {}) {
       const stored = await storage.getObject(filename);
       if (!stored) {
         res.status(404).json({ error: 'Evidence photograph not found.' });
-        return;
-      }
-
-      const authorized = canAccessEvidencePhoto(stored.metadata, {
-        uid: req.firebaseUser!.uid,
-        isStaff: Boolean(req.isStaff),
-      });
-      if (!authorized) {
-        res.status(403).json({
-          error: 'Access denied. Private evidence photographs are restricted to the reporter and authorized staff.',
-        });
         return;
       }
 
@@ -326,55 +230,41 @@ export function createApp(options: CreateAppOptions = {}) {
     }
   });
 
-  // Owner/Staff Visibility Update for Evidence Photographs
-  app.patch(
-    '/api/uploads/:filename/visibility',
-    requireFirebaseAuth,
-    async (req: AuthenticatedRequest, res: Response) => {
-      const filename = String(req.params.filename ?? '');
-      if (!SAFE_FILENAME_REGEX.test(filename)) {
-        res.status(400).json({ error: 'Invalid photograph identifier.' });
+  // Evidence Photo Visibility Metadata Update
+  app.patch('/api/uploads/:filename/visibility', async (req: Request, res: Response) => {
+    const filename = String(req.params.filename ?? '');
+    if (!SAFE_FILENAME_REGEX.test(filename)) {
+      res.status(400).json({ error: 'Invalid photograph identifier.' });
+      return;
+    }
+
+    const nextVisibility = req.body?.visibility;
+    if (nextVisibility !== 'campus' && nextVisibility !== 'private') {
+      res.status(400).json({ error: 'Visibility must be either "campus" or "private".' });
+      return;
+    }
+
+    try {
+      const existing = await storage.getObject(filename);
+      if (!existing) {
+        res.status(404).json({ error: 'Evidence photograph not found.' });
         return;
       }
 
-      const nextVisibility = req.body?.visibility;
-      if (nextVisibility !== 'campus' && nextVisibility !== 'private') {
-        res.status(400).json({ error: 'Visibility must be either "campus" or "private".' });
-        return;
-      }
-
-      try {
-        const existing = await storage.getObject(filename);
-        if (!existing) {
-          res.status(404).json({ error: 'Evidence photograph not found.' });
-          return;
-        }
-
-        const canManage = canManageEvidencePhoto(existing.metadata, {
-          uid: req.firebaseUser!.uid,
-          isStaff: Boolean(req.isStaff),
-        });
-        if (!canManage) {
-          res.status(403).json({ error: 'Only the photo uploader or authorized staff can change photo visibility.' });
-          return;
-        }
-
-        const updated = await storage.updateVisibility(filename, nextVisibility);
-        res.json({ filename, visibility: updated?.visibility ?? nextVisibility });
-      } catch (err) {
-        console.error('Visibility update error:', err);
-        res.status(500).json({ error: 'Failed to update photograph visibility.' });
-      }
-    },
-  );
+      const updated = await storage.updateVisibility(filename, nextVisibility);
+      res.json({ filename, visibility: updated?.visibility ?? nextVisibility });
+    } catch (err) {
+      console.error('Visibility update error:', err);
+      res.status(500).json({ error: 'Failed to update photograph visibility.' });
+    }
+  });
 
   // Gemini Visual Detective Analysis (Real @google/genai server-side vision)
   app.post(
     '/api/ai/analyze-image',
-    requireFirebaseAuth,
     aiLimiter,
     upload.single('image'),
-    async (req: AuthenticatedRequest, res: Response) => {
+    async (req: Request, res: Response) => {
       try {
         let buffer: Buffer | null = null;
 
@@ -410,96 +300,59 @@ export function createApp(options: CreateAppOptions = {}) {
     },
   );
 
-  // Gemini Investigation Assistant (enforces case owner or staff authorization)
-  app.post(
-    '/api/ai/investigation-assist',
-    requireFirebaseAuth,
-    aiLimiter,
-    async (req: AuthenticatedRequest, res: Response) => {
-      try {
-        const { caseCode, lostReport, candidateMatches, timeline, userQuestion } = req.body ?? {};
-        if (!caseCode || !lostReport || typeof lostReport !== 'object') {
-          res.status(400).json({ error: 'Valid caseCode and lostReport are required.' });
-          return;
-        }
-
-        const reportObj = lostReport as Record<string, unknown>;
-        const reporterId = typeof reportObj.reporterId === 'string' ? reportObj.reporterId : '';
-        const visibility = typeof reportObj.visibility === 'string' ? reportObj.visibility : 'campus';
-
-        // Enforce owner or staff authorization for investigation assistance
-        if (!req.isStaff) {
-          if (visibility === 'private' && reporterId !== req.firebaseUser!.uid) {
-            res.status(403).json({ error: 'Access denied to private investigation report.' });
-            return;
-          }
-          if (reporterId && reporterId !== req.firebaseUser!.uid) {
-            res.status(403).json({
-              error: 'Only the report owner or authorized staff can run the Investigation Assistant on this case.',
-            });
-            return;
-          }
-        }
-
-        const brief = await generateInvestigationBrief({
-          caseCode: String(caseCode).slice(0, 40),
-          lostReport: reportObj,
-          candidateMatches: Array.isArray(candidateMatches) ? candidateMatches.slice(0, 10) : [],
-          timeline: Array.isArray(timeline) ? timeline.map(String).slice(0, 30) : [],
-          userQuestion: typeof userQuestion === 'string' ? userQuestion.slice(0, 400) : undefined,
-        });
-
-        res.json({ brief, timestamp: new Date().toISOString() });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Gemini investigation assistant failed.';
-        const status = /GEMINI_API_KEY/i.test(message) ? 503 : 502;
-        res.status(status).json({ error: message });
+  // Gemini Investigation Assistant
+  app.post('/api/ai/investigation-assist', aiLimiter, async (req: Request, res: Response) => {
+    try {
+      const { caseCode, lostReport, candidateMatches, timeline, userQuestion } = req.body ?? {};
+      if (!caseCode || !lostReport || typeof lostReport !== 'object') {
+        res.status(400).json({ error: 'Valid caseCode and lostReport are required.' });
+        return;
       }
-    },
-  );
 
-  // Gemini Analytics Insights (strictly staff-authorized, from aggregated stats)
-  app.post(
-    '/api/ai/analytics-insights',
-    requireFirebaseAuth,
-    requireStaffRole,
-    aiLimiter,
-    async (req: AuthenticatedRequest, res: Response) => {
-      try {
-        const summary = req.body?.summary as CampusAnalyticsSummary | undefined;
-        if (!summary || typeof summary.totalLost !== 'number' || typeof summary.totalFound !== 'number') {
-          res.status(400).json({ error: 'Aggregated analytics summary is required.' });
-          return;
-        }
-        const insights = await generateAnalyticsInsights(summary);
-        res.json({ insights, timestamp: new Date().toISOString() });
-      } catch (err) {
-        const message = err instanceof Error ? err.message : 'Gemini analytics insight generation failed.';
-        const status = /GEMINI_API_KEY/i.test(message) ? 503 : 502;
-        res.status(status).json({ error: message });
+      const brief = await generateInvestigationBrief({
+        caseCode: String(caseCode).slice(0, 40),
+        lostReport: lostReport as Record<string, unknown>,
+        candidateMatches: Array.isArray(candidateMatches) ? candidateMatches.slice(0, 10) : [],
+        timeline: Array.isArray(timeline) ? timeline.map(String).slice(0, 30) : [],
+        userQuestion: typeof userQuestion === 'string' ? userQuestion.slice(0, 400) : undefined,
+      });
+
+      res.json({ brief, timestamp: new Date().toISOString() });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gemini investigation assistant failed.';
+      const status = /GEMINI_API_KEY/i.test(message) ? 503 : 502;
+      res.status(status).json({ error: message });
+    }
+  });
+
+  // Gemini Analytics Insights (strictly from aggregated stats)
+  app.post('/api/ai/analytics-insights', aiLimiter, async (req: Request, res: Response) => {
+    try {
+      const summary = req.body?.summary as CampusAnalyticsSummary | undefined;
+      if (!summary || typeof summary.totalLost !== 'number' || typeof summary.totalFound !== 'number') {
+        res.status(400).json({ error: 'Aggregated analytics summary is required.' });
+        return;
       }
-    },
-  );
+      const insights = await generateAnalyticsInsights(summary);
+      res.json({ insights, timestamp: new Date().toISOString() });
+    } catch (err) {
+      const message = err instanceof Error ? err.message : 'Gemini analytics insight generation failed.';
+      const status = /GEMINI_API_KEY/i.test(message) ? 503 : 502;
+      res.status(status).json({ error: message });
+    }
+  });
 
-  // Server-side Deterministic Matching Evaluation Endpoint (filters unauthorized private reports)
-  app.post('/api/matching/evaluate', requireFirebaseAuth, (req: AuthenticatedRequest, res: Response) => {
+  // Server-side Deterministic Matching Evaluation Endpoint
+  app.post('/api/matching/evaluate', (req: Request, res: Response) => {
     const { lostReports, foundReports, existingMatchIds, minScore } = req.body ?? {};
     if (!Array.isArray(lostReports) || !Array.isArray(foundReports)) {
       res.status(400).json({ error: 'lostReports and foundReports arrays are required.' });
       return;
     }
 
-    const callerUid = req.firebaseUser!.uid;
-    const isStaff = Boolean(req.isStaff);
-    const canSeeReport = (r: { visibility?: string; reporterId?: string }) =>
-      isStaff || r.visibility !== 'private' || r.reporterId === callerUid;
-
-    const authorizedLost = (lostReports as LostReport[]).slice(0, 200).filter(canSeeReport);
-    const authorizedFound = (foundReports as FoundReport[]).slice(0, 200).filter(canSeeReport);
-
     const candidates = generateCandidateMatches(
-      authorizedLost,
-      authorizedFound,
+      (lostReports as LostReport[]).slice(0, 200),
+      (foundReports as FoundReport[]).slice(0, 200),
       new Set(Array.isArray(existingMatchIds) ? existingMatchIds.map(String) : []),
       typeof minScore === 'number' ? Math.max(0, Math.min(100, minScore)) : 30,
     );
@@ -507,24 +360,19 @@ export function createApp(options: CreateAppOptions = {}) {
     res.json({ candidates, count: candidates.length });
   });
 
-  // Aggregated Privacy-Safe CSV Analytics Export (strictly staff-authorized)
-  app.post(
-    '/api/analytics/export-csv',
-    requireFirebaseAuth,
-    requireStaffRole,
-    (req: AuthenticatedRequest, res: Response) => {
-      const summary = req.body?.summary as CampusAnalyticsSummary | undefined;
-      if (!summary || typeof summary.totalLost !== 'number') {
-        res.status(400).json({ error: 'Valid aggregated analytics summary is required.' });
-        return;
-      }
+  // Aggregated Privacy-Safe CSV Analytics Export
+  app.post('/api/analytics/export-csv', (req: Request, res: Response) => {
+    const summary = req.body?.summary as CampusAnalyticsSummary | undefined;
+    if (!summary || typeof summary.totalLost !== 'number') {
+      res.status(400).json({ error: 'Valid aggregated analytics summary is required.' });
+      return;
+    }
 
-      const csv = buildAggregatedAnalyticsCsv(summary);
-      res.setHeader('Content-Type', 'text/csv; charset=utf-8');
-      res.setHeader('Content-Disposition', 'attachment; filename="findora-campus-analytics.csv"');
-      res.send(csv);
-    },
-  );
+    const csv = buildAggregatedAnalyticsCsv(summary);
+    res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+    res.setHeader('Content-Disposition', 'attachment; filename="findora-campus-analytics.csv"');
+    res.send(csv);
+  });
 
   // Multer, CORS & global API error handler
   app.use((err: Error, req: Request, res: Response, next: NextFunction) => {

@@ -1,28 +1,20 @@
 import React, { useEffect, useState } from 'react';
-import { AlertCircle, CheckCircle2, Shield, UserCog } from 'lucide-react';
-import type { UserPrivateInfo, UserProfile, UserRole } from '../types/findora.ts';
-import { grantRoleToUser, updateUserProfileDetails } from '../services/firestoreService.ts';
+import { AlertCircle, CheckCircle2, Shield } from 'lucide-react';
+import type { UserProfile, UserRole } from '../types/findora.ts';
 import { fetchServerHealth } from '../services/apiClient.ts';
 
 interface SettingsViewProps {
   profile: UserProfile;
-  privateInfo: UserPrivateInfo | null;
-  onRefresh: () => Promise<void>;
+  onUpdateProfile: (next: UserProfile) => void;
 }
 
 export const SettingsView: React.FC<SettingsViewProps> = ({
   profile,
-  privateInfo,
-  onRefresh,
+  onUpdateProfile,
 }) => {
   const [displayName, setDisplayName] = useState(profile.displayName);
   const [department, setDepartment] = useState(profile.department ?? '');
-  const [phone, setPhone] = useState(privateInfo?.phone ?? '');
-  const [campusId, setCampusId] = useState(privateInfo?.campusId ?? '');
-
-  // Admin role assignment
-  const [targetUid, setTargetUid] = useState('');
-  const [targetRole, setTargetRole] = useState<UserRole>('reviewer');
+  const [role, setRole] = useState<UserRole>(profile.role);
 
   const [health, setHealth] = useState<{
     status: string;
@@ -31,7 +23,6 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
     storageMode: string;
   } | null>(null);
 
-  const [saving, setSaving] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [notice, setNotice] = useState<string | null>(null);
 
@@ -41,51 +32,32 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       .catch(() => setHealth(null));
   }, []);
 
-  const handleSaveProfile = async (e: React.FormEvent) => {
+  const handleSaveProfile = (e: React.FormEvent) => {
     e.preventDefault();
-    setSaving(true);
     setError(null);
     setNotice(null);
-    try {
-      await updateUserProfileDetails(profile.uid, {
-        displayName,
-        department,
-        phone,
-        campusId,
-        email: privateInfo?.email,
-      });
-      setNotice('Profile and isolated private contact details updated.');
-      await onRefresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Unable to save settings.');
-    } finally {
-      setSaving(false);
-    }
-  };
 
-  const handleAssignRole = async (e: React.FormEvent) => {
-    e.preventDefault();
-    setSaving(true);
-    setError(null);
-    setNotice(null);
-    try {
-      await grantRoleToUser(profile.uid, targetUid, targetRole);
-      setNotice(`Assigned role "${targetRole}" to user ${targetUid}.`);
-      setTargetUid('');
-      await onRefresh();
-    } catch (err) {
-      setError(err instanceof Error ? err.message : 'Role update failed.');
-    } finally {
-      setSaving(false);
+    const cleanName = displayName.trim();
+    if (cleanName.length < 2) {
+      setError('Display name must be at least 2 characters.');
+      return;
     }
+
+    onUpdateProfile({
+      ...profile,
+      displayName: cleanName.slice(0, 100),
+      department: department.trim().slice(0, 120),
+      role,
+    });
+    setNotice('Workspace operator profile updated.');
   };
 
   return (
     <div className="space-y-6 max-w-4xl">
       <div>
-        <h2 className="text-2xl font-semibold text-white">Settings &amp; Access Governance</h2>
+        <h2 className="text-2xl font-semibold text-white">Settings &amp; Workspace Preferences</h2>
         <p className="text-sm text-slate-400 mt-0.5">
-          Manage your operational profile, isolated private contact details, and role-based access policies.
+          Configure your operator display details, active workspace role, and verify backend service status.
         </p>
       </div>
 
@@ -104,8 +76,8 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
       )}
 
       <form onSubmit={handleSaveProfile} className="findora-panel rounded-xl p-6 space-y-4">
-        <h3 className="text-base font-semibold text-white">Account Profile &amp; Isolated PII</h3>
-        <div className="grid grid-cols-1 md:grid-cols-2 gap-4 text-xs">
+        <h3 className="text-base font-semibold text-white">Operator Profile</h3>
+        <div className="grid grid-cols-1 md:grid-cols-3 gap-4 text-xs">
           <div className="space-y-1.5">
             <label htmlFor="set-name" className="block text-slate-300">Display Name</label>
             <input
@@ -118,7 +90,7 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             />
           </div>
           <div className="space-y-1.5">
-            <label htmlFor="set-dept" className="block text-slate-300">Campus Department / Affiliation</label>
+            <label htmlFor="set-dept" className="block text-slate-300">Department / Desk</label>
             <input
               id="set-dept"
               type="text"
@@ -128,80 +100,33 @@ export const SettingsView: React.FC<SettingsViewProps> = ({
             />
           </div>
           <div className="space-y-1.5">
-            <label htmlFor="set-phone" className="block text-slate-300">Private Phone (Isolated in private/info)</label>
-            <input
-              id="set-phone"
-              type="text"
-              value={phone}
-              onChange={(e) => setPhone(e.target.value)}
-              placeholder="Never displayed on public reports"
+            <label htmlFor="set-role" className="block text-slate-300">Workspace Role</label>
+            <select
+              id="set-role"
+              value={role}
+              onChange={(e) => setRole(e.target.value as UserRole)}
               className="w-full px-3.5 py-2.5 rounded-lg bg-[#070d1f] border border-slate-700/80 text-sm text-white"
-            />
-          </div>
-          <div className="space-y-1.5">
-            <label htmlFor="set-campus-id" className="block text-slate-300">Campus ID (Isolated in private/info)</label>
-            <input
-              id="set-campus-id"
-              type="text"
-              value={campusId}
-              onChange={(e) => setCampusId(e.target.value)}
-              placeholder="Optional"
-              className="w-full px-3.5 py-2.5 rounded-lg bg-[#070d1f] border border-slate-700/80 text-sm text-white"
-            />
+            >
+              <option value="admin">Administrator (Full Access)</option>
+              <option value="reviewer">Authorized Reviewer</option>
+              <option value="student">Student / Reporter</option>
+              <option value="finder">Finder</option>
+            </select>
           </div>
         </div>
 
         <div className="pt-2 flex flex-wrap items-center justify-between gap-3 text-xs text-slate-400">
           <span className="font-mono-tabular">
-            UID: {profile.uid} · Assigned Role: <strong className="text-cyan-300 capitalize">{profile.role}</strong>
+            Operator ID: {profile.uid} · Active Role: <strong className="text-cyan-300 capitalize">{profile.role}</strong>
           </span>
           <button
             type="submit"
-            disabled={saving}
-            className="px-5 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400 disabled:opacity-60"
+            className="px-5 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400"
           >
-            {saving ? 'Saving...' : 'Save Profile'}
+            Save Preferences
           </button>
         </div>
       </form>
-
-      {profile.role === 'admin' && (
-        <form onSubmit={handleAssignRole} className="findora-panel rounded-xl p-6 space-y-4">
-          <div className="flex items-center gap-2">
-            <UserCog className="w-4 h-4 text-cyan-400" />
-            <h3 className="text-base font-semibold text-white">Campus Administrator — Role Assignment</h3>
-          </div>
-          <p className="text-xs text-slate-400">
-            Grant Authorized Reviewer or Campus Administrator privileges by writing to the trusted <code className="font-mono-tabular text-slate-300">admins/{'{uid}'}</code> registry enforced by Firestore security rules.
-          </p>
-          <div className="grid grid-cols-1 md:grid-cols-3 gap-3">
-            <input
-              type="text"
-              required
-              value={targetUid}
-              onChange={(e) => setTargetUid(e.target.value)}
-              placeholder="Target Firebase User UID"
-              className="md:col-span-2 px-3.5 py-2 rounded-lg bg-[#070d1f] border border-slate-700/80 text-xs text-white font-mono-tabular"
-            />
-            <select
-              aria-label="Role to assign"
-              value={targetRole}
-              onChange={(e) => setTargetRole(e.target.value as UserRole)}
-              className="px-3.5 py-2 rounded-lg bg-[#070d1f] border border-slate-700/80 text-xs text-white"
-            >
-              <option value="reviewer">Authorized Reviewer</option>
-              <option value="admin">Campus Administrator</option>
-            </select>
-          </div>
-          <button
-            type="submit"
-            disabled={saving}
-            className="px-4 py-2 rounded-lg bg-slate-900 border border-cyan-500/40 text-xs font-semibold text-cyan-300 hover:bg-cyan-950/40"
-          >
-            Assign Role
-          </button>
-        </form>
-      )}
 
       {/* Backend Configuration Verification */}
       <div className="findora-panel rounded-xl p-6 space-y-3">

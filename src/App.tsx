@@ -1,5 +1,4 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { onAuthStateChanged, sendEmailVerification, signOut, type User } from 'firebase/auth';
 import {
   BarChart3,
   Bell,
@@ -8,7 +7,6 @@ import {
   FolderSearch,
   GitCompare,
   LayoutDashboard,
-  LogOut,
   MapPin,
   Menu,
   PackageCheck,
@@ -18,22 +16,14 @@ import {
   ShieldCheck,
   X,
 } from 'lucide-react';
-import { auth } from './firebase.ts';
-import type {
-  NavSection,
-  UserPrivateInfo,
-  UserProfile,
-  UserRole,
-} from './types/findora.ts';
+import type { NavSection, UserProfile } from './types/findora.ts';
 import {
-  ensureUserProfile,
   loadWorkspaceData,
   seedDemoDataset,
   type WorkspaceSnapshot,
 } from './services/firestoreService.ts';
 import { ErrorBoundary } from './components/ErrorBoundary.tsx';
 import { FindoraLogo } from './components/FindoraLogo.tsx';
-import { AuthScreen } from './components/AuthScreen.tsx';
 import { CommandCenterView } from './components/CommandCenterView.tsx';
 import { ReportFormView } from './components/ReportFormView.tsx';
 import { DetectiveMapView } from './components/DetectiveMapView.tsx';
@@ -45,6 +35,45 @@ import { RecoveryCenterView } from './components/RecoveryCenterView.tsx';
 import { NotificationsView } from './components/NotificationsView.tsx';
 import { CampusAnalyticsView } from './components/CampusAnalyticsView.tsx';
 import { SettingsView } from './components/SettingsView.tsx';
+
+const OPERATOR_PROFILE_STORAGE_KEY = 'findora_operator_profile_v1';
+
+const DEFAULT_OPERATOR_PROFILE: UserProfile = {
+  uid: 'findora_operator',
+  displayName: 'FINDORA Operator',
+  role: 'admin',
+  department: 'Hyderabad Lost & Found Command',
+  isDemo: false,
+};
+
+function loadSavedProfile(): UserProfile {
+  try {
+    const raw = window.localStorage.getItem(OPERATOR_PROFILE_STORAGE_KEY);
+    if (!raw) return DEFAULT_OPERATOR_PROFILE;
+    const parsed = JSON.parse(raw) as Partial<UserProfile>;
+    return {
+      uid: typeof parsed.uid === 'string' && parsed.uid ? parsed.uid : DEFAULT_OPERATOR_PROFILE.uid,
+      displayName:
+        typeof parsed.displayName === 'string' && parsed.displayName.trim()
+          ? parsed.displayName.trim()
+          : DEFAULT_OPERATOR_PROFILE.displayName,
+      role:
+        parsed.role === 'student' ||
+        parsed.role === 'finder' ||
+        parsed.role === 'reviewer' ||
+        parsed.role === 'admin'
+          ? parsed.role
+          : 'admin',
+      department:
+        typeof parsed.department === 'string'
+          ? parsed.department
+          : DEFAULT_OPERATOR_PROFILE.department,
+      isDemo: false,
+    };
+  } catch {
+    return DEFAULT_OPERATOR_PROFILE;
+  }
+}
 
 const NAV_ITEMS: Array<{ id: NavSection; label: string; icon: React.ComponentType<{ className?: string }> }> = [
   { id: 'command-center', label: 'Command Center', icon: LayoutDashboard },
@@ -74,11 +103,7 @@ const EMPTY_WORKSPACE: WorkspaceSnapshot = {
 };
 
 function FindoraWorkspace() {
-  const [authReady, setAuthReady] = useState(false);
-  const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [preferredRole, setPreferredRole] = useState<UserRole>('student');
-  const [profile, setProfile] = useState<UserProfile | null>(null);
-  const [privateInfo, setPrivateInfo] = useState<UserPrivateInfo | null>(null);
+  const [profile, setProfile] = useState<UserProfile>(() => loadSavedProfile());
   const [workspace, setWorkspace] = useState<WorkspaceSnapshot>(EMPTY_WORKSPACE);
 
   const [activeTab, setActiveTab] = useState<NavSection>('command-center');
@@ -97,58 +122,34 @@ function FindoraWorkspace() {
   const [preselectedClaimMatchId, setPreselectedClaimMatchId] = useState<string | null>(null);
   const [preselectedInvestigationLostId, setPreselectedInvestigationLostId] = useState<string | null>(null);
 
-  useEffect(() => {
-    const unsubscribe = onAuthStateChanged(auth, (user) => {
-      setFirebaseUser(user);
-      setAuthReady(true);
-      if (!user) {
-        setProfile(null);
-        setPrivateInfo(null);
-        setWorkspace(EMPTY_WORKSPACE);
-      }
-    });
-    return unsubscribe;
+  const handleUpdateProfile = (next: UserProfile) => {
+    setProfile(next);
+    try {
+      window.localStorage.setItem(OPERATOR_PROFILE_STORAGE_KEY, JSON.stringify(next));
+    } catch {
+      // Ignore storage quota errors in restricted contexts
+    }
+  };
+
+  const refreshWorkspace = useCallback(async () => {
+    setLoadingData(true);
+    setBannerError(null);
+    try {
+      const data = await loadWorkspaceData();
+      setWorkspace(data);
+    } catch (err) {
+      setBannerError(err instanceof Error ? err.message : 'Unable to sync Firestore workspace.');
+    } finally {
+      setLoadingData(false);
+    }
   }, []);
 
-  const refreshWorkspace = useCallback(
-    async (userObj?: User | null, currentProfile?: UserProfile | null) => {
-      const targetUser = userObj ?? firebaseUser;
-      if (!targetUser || !targetUser.emailVerified) return;
-
-      setLoadingData(true);
-      setBannerError(null);
-      try {
-        let activeProfile = currentProfile ?? profile;
-        if (!activeProfile) {
-          const ensured = await ensureUserProfile(targetUser, preferredRole);
-          activeProfile = ensured.profile;
-          setProfile(ensured.profile);
-          setPrivateInfo(ensured.privateInfo);
-        }
-        const data = await loadWorkspaceData(targetUser.uid, activeProfile.role);
-        setWorkspace(data);
-      } catch (err) {
-        setBannerError(err instanceof Error ? err.message : 'Unable to sync Firestore workspace.');
-      } finally {
-        setLoadingData(false);
-      }
-    },
-    [firebaseUser, profile, preferredRole],
-  );
-
   useEffect(() => {
-    if (!authReady || !firebaseUser) return;
-    if (!firebaseUser.emailVerified) return;
-
     let cancelled = false;
     (async () => {
       setLoadingData(true);
       try {
-        const ensured = await ensureUserProfile(firebaseUser, preferredRole);
-        if (cancelled) return;
-        setProfile(ensured.profile);
-        setPrivateInfo(ensured.privateInfo);
-        const data = await loadWorkspaceData(firebaseUser.uid, ensured.profile.role);
+        const data = await loadWorkspaceData();
         if (!cancelled) setWorkspace(data);
       } catch (err) {
         if (!cancelled) {
@@ -162,15 +163,14 @@ function FindoraWorkspace() {
     return () => {
       cancelled = true;
     };
-  }, [authReady, firebaseUser, preferredRole]);
+  }, []);
 
   const handleSeedDemo = async () => {
-    if (!firebaseUser || !profile) return;
     setSeedingDemo(true);
     setBannerError(null);
     try {
-      await seedDemoDataset(firebaseUser, profile);
-      await refreshWorkspace(firebaseUser, profile);
+      await seedDemoDataset(profile);
+      await refreshWorkspace();
     } catch (err) {
       setBannerError(err instanceof Error ? err.message : 'Failed to load demo dataset.');
     } finally {
@@ -200,67 +200,8 @@ function FindoraWorkspace() {
     setMobileMenuOpen(false);
   };
 
-  if (!authReady) {
-    return (
-      <div className="min-h-screen findora-grid-bg flex items-center justify-center">
-        <div className="flex flex-col items-center gap-3 text-slate-300">
-          <FindoraLogo size={42} />
-          <p className="text-sm font-medium">Initializing FINDORA AI...</p>
-        </div>
-      </div>
-    );
-  }
-
-  if (!firebaseUser) {
-    return <AuthScreen onRolePreference={setPreferredRole} />;
-  }
-
-  if (!firebaseUser.emailVerified) {
-    return (
-      <div className="min-h-screen findora-grid-bg flex items-center justify-center p-6">
-        <div className="max-w-md w-full findora-panel rounded-xl p-7 space-y-5 text-center">
-          <FindoraLogo size={42} className="mx-auto" />
-          <h2 className="text-xl font-semibold text-white">Verify Your Email Address</h2>
-          <p className="text-sm text-slate-300 leading-relaxed">
-            FINDORA AI security rules require a verified email address before accessing campus lost-and-found records. Check <strong className="text-white">{firebaseUser.email}</strong> for your verification link, then reload.
-          </p>
-          <div className="flex flex-col sm:flex-row gap-2.5 justify-center">
-            <button
-              type="button"
-              onClick={() => sendEmailVerification(firebaseUser)}
-              className="px-4 py-2 rounded-lg bg-cyan-500 text-slate-950 font-semibold text-xs hover:bg-cyan-400"
-            >
-              Resend Verification Email
-            </button>
-            <button
-              type="button"
-              onClick={() => window.location.reload()}
-              className="px-4 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-slate-200 hover:text-white"
-            >
-              I Verified — Continue
-            </button>
-            <button
-              type="button"
-              onClick={() => signOut(auth)}
-              className="px-4 py-2 rounded-lg bg-slate-900 border border-slate-700 text-xs text-rose-300 hover:text-rose-200"
-            >
-              Sign Out
-            </button>
-          </div>
-        </div>
-      </div>
-    );
-  }
-
   const unreadNotifications = workspace.notifications.filter((n) => !n.isRead).length;
   const activeNavMeta = NAV_ITEMS.find((n) => n.id === activeTab) ?? NAV_ITEMS[0];
-
-  const activeProfile: UserProfile = profile ?? {
-    uid: firebaseUser.uid,
-    displayName: firebaseUser.displayName || 'Campus Member',
-    role: preferredRole,
-    isDemo: false,
-  };
 
   return (
     <div className="min-h-screen findora-grid-bg flex text-slate-100">
@@ -302,19 +243,11 @@ function FindoraWorkspace() {
           })}
         </nav>
 
-        <div className="p-4 border-t border-slate-800/80 space-y-3">
+        <div className="p-4 border-t border-slate-800/80">
           <div className="text-xs">
-            <p className="font-semibold text-slate-200 truncate">{activeProfile.displayName}</p>
-            <p className="text-slate-500 capitalize">{activeProfile.role}</p>
+            <p className="font-semibold text-slate-200 truncate">{profile.displayName}</p>
+            <p className="text-slate-500 capitalize">{profile.role}</p>
           </div>
-          <button
-            type="button"
-            onClick={() => signOut(auth)}
-            className="w-full flex items-center justify-center gap-2 px-3 py-2 rounded-lg bg-slate-900 border border-slate-800 text-xs font-medium text-slate-300 hover:text-rose-300 hover:border-rose-500/40 transition-colors"
-          >
-            <LogOut className="w-3.5 h-3.5" />
-            Sign Out
-          </button>
         </div>
       </aside>
 
@@ -370,15 +303,9 @@ function FindoraWorkspace() {
                 );
               })}
             </nav>
-            <div className="p-4 border-t border-slate-800">
-              <button
-                type="button"
-                onClick={() => signOut(auth)}
-                className="w-full py-2.5 rounded-lg bg-slate-900 border border-slate-800 text-xs text-slate-200 flex items-center justify-center gap-2"
-              >
-                <LogOut className="w-4 h-4" />
-                Sign Out
-              </button>
+            <div className="p-4 border-t border-slate-800 text-xs">
+              <p className="font-semibold text-slate-200 truncate">{profile.displayName}</p>
+              <p className="text-slate-500 capitalize">{profile.role}</p>
             </div>
           </div>
         </div>
@@ -446,7 +373,7 @@ function FindoraWorkspace() {
           {activeTab === 'report-lost' && (
             <ReportFormView
               mode="lost"
-              profile={activeProfile}
+              profile={profile}
               reports={workspace.lostReports}
               onRefresh={() => refreshWorkspace()}
               onOpenDossier={handleOpenDossier}
@@ -456,7 +383,7 @@ function FindoraWorkspace() {
           {activeTab === 'report-found' && (
             <ReportFormView
               mode="found"
-              profile={activeProfile}
+              profile={profile}
               reports={workspace.foundReports}
               onRefresh={() => refreshWorkspace()}
               onOpenDossier={handleOpenDossier}
@@ -482,7 +409,7 @@ function FindoraWorkspace() {
 
           {activeTab === 'match-intelligence' && (
             <MatchIntelligenceView
-              profile={activeProfile}
+              profile={profile}
               lostReports={workspace.lostReports}
               foundReports={workspace.foundReports}
               matches={workspace.matches}
@@ -494,7 +421,7 @@ function FindoraWorkspace() {
 
           {activeTab === 'investigations' && (
             <InvestigationsView
-              profile={activeProfile}
+              profile={profile}
               lostReports={workspace.lostReports}
               foundReports={workspace.foundReports}
               matches={workspace.matches}
@@ -518,7 +445,7 @@ function FindoraWorkspace() {
 
           {activeTab === 'ownership-guardian' && (
             <OwnershipGuardianView
-              profile={activeProfile}
+              profile={profile}
               lostReports={workspace.lostReports}
               foundReports={workspace.foundReports}
               matches={workspace.matches}
@@ -531,7 +458,7 @@ function FindoraWorkspace() {
 
           {activeTab === 'recovery-center' && (
             <RecoveryCenterView
-              profile={activeProfile}
+              profile={profile}
               lostReports={workspace.lostReports}
               foundReports={workspace.foundReports}
               recoveries={workspace.recoveries}
@@ -560,9 +487,8 @@ function FindoraWorkspace() {
 
           {activeTab === 'settings' && (
             <SettingsView
-              profile={activeProfile}
-              privateInfo={privateInfo}
-              onRefresh={() => refreshWorkspace()}
+              profile={profile}
+              onUpdateProfile={handleUpdateProfile}
             />
           )}
         </main>

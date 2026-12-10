@@ -1,6 +1,5 @@
 import React, { useEffect, useState } from 'react';
-import { CameraOff, ShieldCheck } from 'lucide-react';
-import { fetchProtectedImageBlobUrl } from '../services/apiClient.ts';
+import { CameraOff } from 'lucide-react';
 
 interface ProtectedImageProps {
   src?: string;
@@ -15,46 +14,21 @@ export const ProtectedImage: React.FC<ProtectedImageProps> = ({
   className = 'w-full h-44 object-cover',
   fallbackLabel = 'No photograph attached',
 }) => {
-  const [resolvedUrl, setResolvedUrl] = useState<string | null>(null);
   const [failed, setFailed] = useState(false);
 
   useEffect(() => {
-    let active = true;
-    let objectUrl: string | null = null;
     setFailed(false);
-
-    if (!src) {
-      setResolvedUrl(null);
-      return;
-    }
-
-    if (src.startsWith('/api/uploads/')) {
-      setResolvedUrl(null);
-      fetchProtectedImageBlobUrl(src)
-        .then((blobUrl) => {
-          if (!active) {
-            URL.revokeObjectURL(blobUrl);
-            return;
-          }
-          objectUrl = blobUrl;
-          setResolvedUrl(blobUrl);
-        })
-        .catch(() => {
-          if (active) setFailed(true);
-        });
-    } else if (src.startsWith('/src/assets/') || src.startsWith('blob:') || src.startsWith('data:image/')) {
-      setResolvedUrl(src);
-    } else {
-      setFailed(true);
-    }
-
-    return () => {
-      active = false;
-      if (objectUrl) URL.revokeObjectURL(objectUrl);
-    };
   }, [src]);
 
-  if (!src || failed) {
+  const isAllowedSrc = Boolean(
+    src &&
+      (src.startsWith('/api/uploads/') ||
+        src.startsWith('/src/assets/') ||
+        src.startsWith('blob:') ||
+        src.startsWith('data:image/')),
+  );
+
+  if (!src || !isAllowedSrc || failed) {
     return (
       <div
         className={`${className} flex flex-col items-center justify-center bg-gradient-to-br from-[#0c142c] via-[#091024] to-[#070b18] border border-slate-800/80 text-slate-400 px-4 text-center`}
@@ -67,21 +41,9 @@ export const ProtectedImage: React.FC<ProtectedImageProps> = ({
     );
   }
 
-  if (!resolvedUrl) {
-    return (
-      <div
-        className={`${className} flex flex-col items-center justify-center bg-[#0a1126] border border-slate-800/80 text-slate-400`}
-        aria-label="Loading protected evidence photograph"
-      >
-        <ShieldCheck className="w-5 h-5 text-cyan-400 mb-1.5" />
-        <span className="text-xs text-slate-400">Decrypting protected photo...</span>
-      </div>
-    );
-  }
-
   return (
     <img
-      src={resolvedUrl}
+      src={src}
       alt={alt}
       referrerPolicy="no-referrer"
       onError={() => setFailed(true)}

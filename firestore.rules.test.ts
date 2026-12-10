@@ -3,9 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 
 /**
- * Static & contract security verification for FINDORA AI firestore.rules and Firestore batch workflows.
- * Covers the Dirty Dozen security invariants + P0/P1 audit hardening checks.
- * (Live Firebase Emulator tests require the Java Firestore Emulator runtime.)
+ * Static & contract verification for FINDORA AI firestore.rules and atomic Firestore batch workflows.
  */
 describe('Firestore Security Rules & Atomic Workflow Audit', () => {
   const rulesText = fs.readFileSync(path.resolve(process.cwd(), 'firestore.rules'), 'utf8');
@@ -43,82 +41,58 @@ describe('Firestore Security Rules & Atomic Workflow Audit', () => {
     expect(Object.keys(blueprint.firestore).length).toBeGreaterThanOrEqual(11);
   });
 
-  it('blocks self-assigned admin role escalation and requires email verification', () => {
-    expect(rulesText).toContain('request.auth.token.email_verified == true');
-    expect(rulesText).toContain("incoming().role in ['student', 'finder'] || isBootstrappedAdmin()");
-    expect(rulesText).toContain('incoming().role == existing().role');
+  it('keeps unused user PII and admin collections locked down while auth is removed', () => {
+    expect(rulesText).toMatch(/match \/users\/\{userId\}\s*\{\s*allow read, write: if false;/);
+    expect(rulesText).toMatch(/match \/private\/\{docId\}\s*\{\s*allow read, write: if false;/);
+    expect(rulesText).toMatch(/match \/admins\/\{userId\}\s*\{\s*allow read, write: if false;/);
   });
 
-  it('isolates PII in /users/{userId}/private/{docId} and forbids listing', () => {
-    expect(rulesText).toMatch(/match \/private\/\{docId\}[\s\S]*allow list: if false;/);
-    expect(rulesText).toMatch(/match \/private\/\{docId\}[\s\S]*userId == request\.auth\.uid \|\| isAdmin\(\)/);
+  it('bounds all list queries and enforces strict schema validation', () => {
+    expect(rulesText).toContain('allow list: if request.query.limit <= 100;');
+    expect(rulesText).toContain('isValidLostReport(incoming())');
+    expect(rulesText).toContain('isValidFoundReport(incoming())');
+    expect(rulesText).toContain('isValidMatch(incoming())');
+    expect(rulesText).toContain('isValidOwnershipClaim(incoming())');
+    expect(rulesText).toContain('isValidRecovery(incoming())');
   });
 
-  it('prevents verification-question deterministic-ID squatting and enforces report ownership', () => {
-    expect(rulesText).toContain('function isReportOwner(reportType, reportId)');
+  it('enforces deterministic verification-question IDs, immutable createdAt, and expected secretId', () => {
     expect(rulesText).toMatch(
-      /match \/verificationQuestions\/\{questionId\}[\s\S]*allow create:[\s\S]*questionId == 'vq_' \+ incoming\(\)\.reportId[\s\S]*isReportOwner\(incoming\(\)\.reportType, incoming\(\)\.reportId\) \|\| isReviewerOrAdmin\(\)/,
+      /match \/verificationQuestions\/\{questionId\}[\s\S]*questionId == 'vq_' \+ incoming\(\)\.reportId/,
     );
     expect(rulesText).toMatch(
-      /match \/verificationQuestions\/\{questionId\}[\s\S]*allow update:[\s\S]*incoming\(\)\.createdAt == existing\(\)\.createdAt/,
+      /match \/verificationQuestions\/\{questionId\}[\s\S]*incoming\(\)\.createdAt == existing\(\)\.createdAt/,
     );
-  });
-
-  it('isolates private verification answers from claimants and restricts secretId to expected', () => {
     expect(rulesText).toMatch(/match \/secrets\/\{secretId\}[\s\S]*allow list: if false;/);
-    expect(rulesText).toMatch(
-      /match \/secrets\/\{secretId\}[\s\S]*creatorId == request\.auth\.uid \|\|[\s\S]*isReviewerOrAdmin\(\)/,
-    );
-    expect(rulesText).toMatch(/match \/secrets\/\{secretId\}[\s\S]*allow create:[\s\S]*secretId == 'expected'/);
-    expect(rulesText).toMatch(/match \/secrets\/\{secretId\}[\s\S]*allow update:[\s\S]*secretId == 'expected'/);
+    expect(rulesText).toMatch(/match \/secrets\/\{secretId\}[\s\S]*secretId == 'expected'/);
   });
 
-  it('enforces cross-document referential integrity on matches and ownershipClaims creation', () => {
+  it('enforces cross-document referential integrity on matches, ownershipClaims, and recoveries', () => {
     expect(rulesText).toMatch(
       /match \/matches\/\{matchId\}[\s\S]*incoming\(\)\.lostReporterId == get\(\/databases\/\$\(database\)\/documents\/lostReports\/\$\(incoming\(\)\.lostReportId\)\)\.data\.reporterId/,
     );
     expect(rulesText).toMatch(
       /match \/ownershipClaims\/\{claimId\}[\s\S]*incoming\(\)\.ownerId == get\(\/databases\/\$\(database\)\/documents\/matches\/\$\(incoming\(\)\.matchId\)\)\.data\.foundReporterId/,
     );
-  });
-
-  it('prevents claimants from self-approving ownership claims', () => {
     expect(rulesText).toMatch(
-      /match \/ownershipClaims\/\{claimId\}[\s\S]*incoming\(\)\.status == 'verification_pending'[\s\S]*incoming\(\)\.reviewerId == ''/,
-    );
-    expect(rulesText).toMatch(
-      /match \/ownershipClaims\/\{claimId\}[\s\S]*allow update:[\s\S]*isReviewerOrAdmin\(\)/,
+      /match \/recoveries\/\{recoveryId\}[\s\S]*getAfter\(\/databases\/\$\(database\)\/documents\/ownershipClaims\/\$\(incoming\(\)\.claimId\)\)\.data\.status == 'ownership_verified'/,
     );
   });
 
-  it('requires reviewer/admin authorization and atomic claim approval for recovery creation and confirmation', () => {
-    expect(rulesText).toMatch(
-      /match \/recoveries\/\{recoveryId\}[\s\S]*allow create:[\s\S]*isReviewerOrAdmin\(\)[\s\S]*getAfter\(\/databases\/\$\(database\)\/documents\/ownershipClaims\/\$\(incoming\(\)\.claimId\)\)\.data\.status == 'ownership_verified'/,
-    );
-    expect(rulesText).toMatch(/match \/recoveries\/\{recoveryId\}[\s\S]*existing\(\)\.status != 'recovered'/);
-  });
-
-  it('enforces append-only immutable audit logs', () => {
+  it('enforces append-only immutable audit logs and server-time temporal integrity', () => {
     expect(rulesText).toMatch(/match \/auditLogs\/\{logId\}[\s\S]*allow update: if false;[\s\S]*allow delete: if false;/);
-  });
-
-  it('enforces server-time temporal integrity and ID poisoning guards', () => {
     expect(rulesText).toContain('incoming().createdAt == request.time');
     expect(rulesText).toContain('incoming().updatedAt == request.time');
     expect(rulesText).toContain("id.matches('^[a-zA-Z0-9_\\\\-]+$')");
-    expect(rulesText).toContain('id.size() <= 128');
   });
 
   it('uses atomic writeBatch for verification updates, ownership review, and recovery transitions', () => {
-    // Verification questions update without overwriting createdAt
     expect(serviceText).toMatch(
       /export async function saveVerificationQuestionSet[\s\S]*if \(existingQuestion\.exists\(\)\)[\s\S]*batch\.update\(qRef,/,
     );
-    // Ownership claim review commits claim + match + recovery + notification + audit atomically
     expect(serviceText).toMatch(
       /export async function reviewOwnershipClaim[\s\S]*const batch = writeBatch\(db\);[\s\S]*batch\.update\(doc\(db, 'ownershipClaims'[\s\S]*batch\.update\(doc\(db, 'matches'[\s\S]*await batch\.commit\(\);/,
     );
-    // Recovery coordination commits recovery + match + reports + notification + audit atomically
     expect(serviceText).toMatch(
       /export async function updateRecoveryCoordination[\s\S]*const batch = writeBatch\(db\);[\s\S]*batch\.update\(doc\(db, 'recoveries'[\s\S]*batch\.update\(doc\(db, 'matches'[\s\S]*await batch\.commit\(\);/,
     );
