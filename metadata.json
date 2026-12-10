@@ -1,0 +1,8 @@
+{
+  "name": "FINDORA AI",
+  "description": "Lost something? Let AI find it. An AI-powered Lost & Found Detective intelligence platform with Gemini visual analysis, explainable matching, live campus map, and secure ownership verification.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}
